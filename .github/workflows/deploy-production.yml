@@ -21,10 +21,6 @@ jobs:
     timeout-minutes: 20
 
     env:
-      VPS_HOST: ${{ secrets.VPS_HOST }}
-      VPS_PORT: ${{ secrets.VPS_PORT }}
-      VPS_USER: ${{ secrets.VPS_USER }}
-      DEPLOY_PATH: ${{ secrets.DEPLOY_PATH }}
       HEALTHCHECK_HOST: drmanuelespinoza.com
 
     steps:
@@ -62,129 +58,34 @@ jobs:
           npm run build
           test -f out/index.html
 
-      - name: Configure repository SSH key
+      - name: Deploy to Cloudflare Workers
+        id: deploy
+        uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          wranglerVersion: "4.173.1"
+          command: deploy
+
+      - name: Health check
         env:
-          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
-          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+          DEPLOY_URL: ${{ steps.deploy.outputs.deployment-url }}
         run: |
-          SSH_KEY="$RUNNER_TEMP/deploy_key"
-          KNOWN_HOSTS="$RUNNER_TEMP/known_hosts"
-          printf '%s\n' "$VPS_SSH_KEY" > "$SSH_KEY"
-          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$KNOWN_HOSTS"
-          chmod 600 "$SSH_KEY" "$KNOWN_HOSTS"
-          ssh-keygen -F "$VPS_HOST" -f "$KNOWN_HOSTS" >/dev/null
-
-      - name: Transfer compiled release
-        run: |
-          SSH_KEY="$RUNNER_TEMP/deploy_key"
-          KNOWN_HOSTS="$RUNNER_TEMP/known_hosts"
-          SSH_OPTIONS=(
-            -i "$SSH_KEY"
-            -p "$VPS_PORT"
-            -o BatchMode=yes
-            -o IdentitiesOnly=yes
-            -o StrictHostKeyChecking=yes
-            -o UserKnownHostsFile="$KNOWN_HOSTS"
-          )
-          release="$DEPLOY_PATH/releases/$GITHUB_SHA"
-          incoming="$DEPLOY_PATH/releases/.incoming-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-
-          if ssh "${SSH_OPTIONS[@]}" "$VPS_USER@$VPS_HOST" \
-            "test -d '$release'"; then
-            printf 'Release %s already exists; reusing it\n' "$GITHUB_SHA"
-          else
-            COPYFILE_DISABLE=1 tar --no-xattrs -C out -czf - . |
-              ssh "${SSH_OPTIONS[@]}" "$VPS_USER@$VPS_HOST" \
-                "set -eu; mkdir '$incoming'; tar -xzf - -C '$incoming'; mv '$incoming' '$release'"
-          fi
-
-      - name: Activate release and run health check
-        run: |
-          SSH_KEY="$RUNNER_TEMP/deploy_key"
-          KNOWN_HOSTS="$RUNNER_TEMP/known_hosts"
-          SSH_OPTIONS=(
-            -i "$SSH_KEY"
-            -p "$VPS_PORT"
-            -o BatchMode=yes
-            -o IdentitiesOnly=yes
-            -o StrictHostKeyChecking=yes
-            -o UserKnownHostsFile="$KNOWN_HOSTS"
-          )
-
-          # Derivado de data/routes.ts (fuente unica de verdad de las rutas del
-          # sitio) en vez de hardcodeado: si mañana se agrega o quita una
-          # pagina en data/routes.ts, el health check la cubre sin que haga
-          # falta acordarse de tocar este workflow tambien. El checkout de
-          # este job sigue disponible en el filesystem del runner en este
-          # paso, asi que no hace falta un paso nuevo para leerlo.
-          ROUTE_PATHS="$(node -e "import('./data/routes.ts').then(m => console.log(m.routes.map((r) => r.path).join(' ')))")"
-
-          ssh "${SSH_OPTIONS[@]}" "$VPS_USER@$VPS_HOST" \
-            "bash -s -- '$DEPLOY_PATH' '$GITHUB_SHA' '$HEALTHCHECK_HOST' '$ROUTE_PATHS'" <<'REMOTE_ACTIVATE'
           set -euo pipefail
-          deploy_path="$1"
-          sha="$2"
-          healthcheck_host="$3"
-          route_paths="$4"
-          previous=""
-
-          if [[ -L "$deploy_path/current" ]]; then
-            previous="$(readlink "$deploy_path/current")"
-          fi
-
-          ln -sfn "releases/$sha" "$deploy_path/current.next"
-          mv -Tf "$deploy_path/current.next" "$deploy_path/current"
-
-          # Recorre las 8 rutas del contrato (no solo "/"): un despliegue que
-          # tumba 7 de 8 paginas pero deja "/" sirviendo debe fallar igual.
-          # No se usa "curl -fsS": -f solo distingue 2xx de 4xx/5xx, así que
-          # un 301 (por ejemplo el bucle de /index.html de docs/seo-nginx.md
-          # seccion 3.3 si algun dia esa regla vuelve a aplicarse mal) pasa
-          # como "exito" para -f aunque nunca llegue un 200. Por eso se
-          # captura el codigo con -o /dev/null -w '%{http_code}' sin -L (no
-          # seguir redirecciones) y se compara explicitamente contra "200":
-          # una redireccion queda expuesta con su propio codigo (301/302),
-          # no oculta detras del 200 al que redirige.
-          #
-          # Se consulta por HTTPS con --resolve, no por http://127.0.0.1 con
-          # cabecera Host: el bloque de puerto 80 que administra Certbot
-          # redirige TODO a https, asi que sobre http las 8 rutas devuelven
-          # 301 sin llegar nunca al sitio. Ese era el agujero real del check
-          # anterior con "curl -fsS": -f no falla ante un 301, de modo que
-          # pasaba en verde sin haber comprobado una sola pagina.
-          # --resolve apunta el nombre publico a 127.0.0.1 conservando el SNI,
-          # asi que el certificado valida y no hace falta -k: el health check
-          # tambien cubre TLS.
+          # Rutas derivadas de data/routes.ts (fuente unica de verdad). Se exige
+          # 200 exacto, sin seguir redirecciones: un 301 no cuenta como exito.
+          ROUTE_PATHS="$(node -e "import('./data/routes.ts').then(m => console.log(m.routes.map((r) => r.path).join(' ')))")"
           all_ok=1
-          for path in $route_paths; do
-            code="$(curl -s -o /dev/null -w '%{http_code}' \
-              --resolve "${healthcheck_host}:443:127.0.0.1" \
-              "https://${healthcheck_host}${path}")" \
-              || code="000"
-            if [[ "$code" == "200" ]]; then
-              printf 'Health check OK   %-28s %s\n' "$path" "$code"
-            else
-              printf 'Health check FAIL %-28s %s\n' "$path" "$code" >&2
-              all_ok=0
-            fi
+          for base in "${DEPLOY_URL%/}" "https://${HEALTHCHECK_HOST}"; do
+            [ -n "$base" ] || continue
+            for path in $ROUTE_PATHS; do
+              code="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 --retry-all-errors "${base}${path}")" || code="000"
+              if [ "$code" = "200" ]; then
+                printf 'Health check OK   %s%s %s\n' "$base" "$path" "$code"
+              else
+                printf 'Health check FAIL %s%s %s\n' "$base" "$path" "$code" >&2
+                all_ok=0
+              fi
+            done
           done
-
-          if [[ "$all_ok" -ne 1 ]]; then
-            if [[ -n "$previous" ]]; then
-              ln -sfn "$previous" "$deploy_path/current.rollback"
-              mv -Tf "$deploy_path/current.rollback" "$deploy_path/current"
-              printf 'Health check failed on at least one route; rollback restored %s\n' "$previous" >&2
-            else
-              printf 'Health check failed on at least one route and no previous release exists\n' >&2
-            fi
-            exit 1
-          fi
-
-          printf 'Activated release %s\n' "$sha"
-          printf 'Releases older than the newest five (not deleted):\n'
-          find "$deploy_path/releases" -mindepth 1 -maxdepth 1 -type d \
-            ! -name '.incoming-*' -printf '%T@ %f\n' |
-            sort -nr |
-            tail -n +6 |
-            cut -d' ' -f2- || true
-          REMOTE_ACTIVATE
+          [ "$all_ok" -eq 1 ]

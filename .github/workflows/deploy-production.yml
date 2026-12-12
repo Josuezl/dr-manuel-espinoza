@@ -79,7 +79,13 @@ jobs:
           for base in "${DEPLOY_URL%/}" "https://${HEALTHCHECK_HOST}"; do
             [ -n "$base" ] || continue
             for path in $ROUTE_PATHS; do
-              code="$(curl -s -o /dev/null -w '%{http_code}' --retry 3 --retry-all-errors "${base}${path}")" || code="000"
+              # Justo despues de publicar, Cloudflare tarda unos segundos en
+              # distribuir los archivos y puede responder 404: se reintenta.
+              for attempt in 1 2 3 4 5 6; do
+                code="$(curl -s -o /dev/null -w '%{http_code}' "${base}${path}")" || code="000"
+                [ "$code" = "200" ] && break
+                sleep 10
+              done
               if [ "$code" = "200" ]; then
                 printf 'Health check OK   %s%s %s\n' "$base" "$path" "$code"
               else

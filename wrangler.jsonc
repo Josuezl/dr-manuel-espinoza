@@ -1,0 +1,17 @@
+// Publicación en Cloudflare Workers. Reemplaza al VPS jz-prod-01 (nginx).
+// GitHub Actions compila `out/` y corre `wrangler deploy` en cada push a main.
+{
+  "name": "drmanuelespinoza-com",
+  "main": "worker/index.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "assets": {
+    "directory": "./out",
+    "binding": "ASSETS",
+    // URLs sin .html ni barra final: /infarto sirve infarto.html,
+    // /infarto/ y /infarto.html redirigen a /infarto, /index.html a /.
+    "html_handling": "drop-trailing-slash",
+    "not_found_handling": "404-page",
+    "run_worker_first": true
+  }
+}
